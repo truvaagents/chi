@@ -20,8 +20,8 @@ type ctxKeyRequestID int
 // RequestIDKey is the key that holds the unique request ID in a request context.
 const RequestIDKey ctxKeyRequestID = 0
 
-// RequestIDHeader is the name of the HTTP Header which contains the request id.
-// Exported so that it can be changed by developers
+// RequestIDHeader is the name of the HTTP header from which RequestID reads an
+// incoming request ID. Use RequestIDWithOpts to configure a header per instance.
 var RequestIDHeader = "X-Request-Id"
 
 var prefix string
@@ -60,22 +60,57 @@ func init() {
 }
 
 // RequestID is a middleware that injects a request ID into the context of each
-// request. A request ID is a string of the form "host.example.com/random-0001",
-// where "random" is a base62 random string that uniquely identifies this go
-// process, and where the last number is an atomically incremented request
-// counter.
+// request. It reads RequestIDHeader on each request and uses any non-empty
+// incoming ID as-is. Otherwise it generates an ID of the form
+// "host.example.com/random-000001", where "random" identifies this Go process
+// and the last number is an atomically incremented request counter.
 func RequestID(next http.Handler) http.Handler {
-	fn := func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		requestID := r.Header.Get(RequestIDHeader)
-		if requestID == "" {
-			myid := reqid.Add(1)
-			requestID = fmt.Sprintf("%s-%06d", prefix, myid)
-		}
-		ctx = context.WithValue(ctx, RequestIDKey, requestID)
-		next.ServeHTTP(w, r.WithContext(ctx))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveWithRequestID(w, r, next, RequestIDHeader, defaultRequestID)
+	})
+}
+
+// RequestIDOpts configures an instance of the request ID middleware.
+type RequestIDOpts struct {
+	// Header is the incoming request header to read. If empty, the value of
+	// RequestIDHeader at the time of the RequestIDWithOpts call is used.
+	Header string
+
+	// Generator is called when the selected header is missing or empty. If
+	// nil, the same generator as RequestID is used. A custom generator must
+	// be safe for concurrent calls.
+	Generator func() string
+}
+
+// RequestIDWithOpts returns middleware that stores a request ID in the context,
+// where it can be read with GetReqID. A non-empty ID in the selected header is
+// used as-is without calling the generator. Otherwise the generator's result is
+// used, even if another header contains an ID.
+func RequestIDWithOpts(opts RequestIDOpts) func(http.Handler) http.Handler {
+	if opts.Header == "" {
+		opts.Header = RequestIDHeader
 	}
-	return http.HandlerFunc(fn)
+	if opts.Generator == nil {
+		opts.Generator = defaultRequestID
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serveWithRequestID(w, r, next, opts.Header, opts.Generator)
+		})
+	}
+}
+
+func serveWithRequestID(w http.ResponseWriter, r *http.Request, next http.Handler, header string, generator func() string) {
+	requestID := r.Header.Get(header)
+	if requestID == "" {
+		requestID = generator()
+	}
+	ctx := context.WithValue(r.Context(), RequestIDKey, requestID)
+	next.ServeHTTP(w, r.WithContext(ctx))
+}
+
+func defaultRequestID() string {
+	return fmt.Sprintf("%s-%06d", prefix, NextRequestID())
 }
 
 // GetReqID returns a request ID from the given context if one is present.
